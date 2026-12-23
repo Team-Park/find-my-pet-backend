@@ -7,9 +7,6 @@ import org.springframework.context.annotation.Configuration
 @Configuration
 class FlywayConfig {
     @Bean
-    fun cleanMigrateStrategy(): FlywayMigrationStrategy =
-        FlywayMigrationStrategy { flyway ->
-            flyway.repair()
-            flyway.migrate()
-        }
+    fun migrateStrategy(): FlywayMigrationStrategy =
+        FlywayMigrationStrategy { flyway -> flyway.migrate() }
 }
