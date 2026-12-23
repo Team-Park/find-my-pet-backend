@@ -8,6 +8,7 @@ import com.park.animal.post.dto.PostSummaryResponse
 import com.park.animal.post.repository.PostRepository
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import java.time.LocalDateTime
 import java.util.UUID
 
 @Service
@@ -20,11 +21,18 @@ class BookmarkService(
         userId: UUID,
         postId: UUID,
     ): PostBookmark {
-        if (!postRepository.existsById(postId)) throw BusinessException(ErrorCode.NOT_FOUND_POST)
-        bookmarkRepository.findByUserIdAndPostIdAndDeletedAtIsNull(userId, postId)?.let {
-            throw BusinessException(ErrorCode.DUPLICATE_BOOKMARK)
-        }
-        return bookmarkRepository.save(PostBookmark(userId = userId, postId = postId))
+        // Serialize writers on the parent even when this member has no bookmark row yet.
+        val post = bookmarkRepository.lockPost(postId)
+        if (post == null || post.deletedAt != null) throw BusinessException(ErrorCode.NOT_FOUND_POST)
+
+        val existing = bookmarkRepository.findByUserIdAndPostId(userId, postId)
+            ?: return bookmarkRepository.save(PostBookmark(userId = userId, postId = postId))
+        if (existing.deletedAt == null) throw BusinessException(ErrorCode.DUPLICATE_BOOKMARK)
+
+        // V7 keeps the unique member/post pair after soft deletion.
+        existing.deletedAt = null
+        existing.createdAt = LocalDateTime.now()
+        return existing
     }
 
     @Transactional
@@ -32,6 +40,7 @@ class BookmarkService(
         userId: UUID,
         postId: UUID,
     ) {
+        bookmarkRepository.lockPost(postId)
         val b =
             bookmarkRepository.findByUserIdAndPostIdAndDeletedAtIsNull(userId, postId)
                 ?: throw BusinessException(ErrorCode.NOT_FOUND_BOOKMARK)
