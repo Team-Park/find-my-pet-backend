@@ -30,13 +30,16 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.verifyNoInteractions
 import org.mockito.kotlin.whenever
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.beans.factory.config.BeanPostProcessor
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest
+import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.boot.test.mock.mockito.MockBean
 import org.springframework.context.annotation.Import
 import org.springframework.http.MediaType
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.jdbc.datasource.DelegatingDataSource
 import org.springframework.mock.web.MockMultipartFile
 import org.springframework.mock.web.MockPart
 import org.springframework.test.context.DynamicPropertyRegistry
@@ -56,8 +59,14 @@ import org.woo.storagesdk.dto.MinioUploadResponse
 import org.woo.storagesdk.dto.MinioUploadSpec
 import org.woo.storagesdk.usecase.MinioAdminClient
 import org.woo.storagesdk.usecase.StorageClient
+import java.lang.reflect.InvocationHandler
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Proxy
+import java.sql.Connection
+import java.sql.SQLNonTransientConnectionException
 import java.time.LocalDateTime
 import java.util.UUID
+import javax.sql.DataSource
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -301,6 +310,30 @@ class PostRegistrationIT {
     }
 
     @Test
+    fun photosStayWhenTheCommitWasAppliedButItsReplyWasLost() = runBlocking {
+        commitReplyLost = true
+        assertFailsWith<Exception> { service.registerPost(command) }
+        assertFalse(commitReplyLost)
+        assertEquals(1, ids().size)
+        assertEquals(2, uploaded.size)
+        assertTrue(removed.isEmpty())
+    }
+
+    @Test
+    fun aPhotoCanBeDeletedOnlyThroughItsOwnPost() = runBlocking {
+        val mine = posts.save(Post.createPostFromCommand(command))
+        val neighbor = UUID.randomUUID()
+        val other = posts.save(Post.createPostFromCommand(command.copy(userId = neighbor)))
+        service.addPostImage(listOf(photo), other.id, neighbor, command.applicationId)
+        val target = posts.findPostDetailWithImages(other.id, null)!!.imageUrls.single().id
+        val error = assertFailsWith<BusinessException> { service.deletePostImage(owner, target, mine.id) }
+        assertEquals("NOT_FOUND_POST_IMAGE", error.errorCode.name)
+        assertEquals(1, posts.findPostDetailWithImages(other.id, null)!!.imageUrls.size)
+        service.deletePostImage(neighbor, target, other.id)
+        assertTrue(posts.findPostDetailWithImages(other.id, null)!!.imageUrls.isEmpty())
+    }
+
+    @Test
     fun imageInsertFailureRollsBackPostAndRemovesOnlyThisBatch() = runBlocking {
         // 테스트 컨테이너에서만 두 번째 사진 저장에 실패하게 만든다.
         jdbc.execute(
@@ -326,7 +359,38 @@ class PostRegistrationIT {
         }
     }
 
+    /** 커밋은 반영됐지만 응답을 받기 전에 DB 연결이 끊긴 상황을 만든다. */
+    @TestConfiguration
+    class LostCommitReply : BeanPostProcessor {
+        override fun postProcessAfterInitialization(
+            bean: Any,
+            beanName: String,
+        ): Any {
+            if (bean !is DataSource) return bean
+            return object : DelegatingDataSource(bean) {
+                override fun getConnection(): Connection {
+                    val real = super.getConnection()
+                    val handler = InvocationHandler { _, method, args ->
+                        val result = try {
+                            method.invoke(real, *(args ?: emptyArray()))
+                        } catch (e: InvocationTargetException) {
+                            throw e.targetException
+                        }
+                        if (method.name == "commit" && commitReplyLost) {
+                            commitReplyLost = false
+                            throw SQLNonTransientConnectionException("commit reply lost")
+                        }
+                        result
+                    }
+                    return Proxy.newProxyInstance(javaClass.classLoader, arrayOf(Connection::class.java), handler) as Connection
+                }
+            }
+        }
+    }
+
     companion object {
+        private var commitReplyLost = false
+
         @Container
         @JvmStatic
         val mysql = MySQLContainer("mysql:8.4")

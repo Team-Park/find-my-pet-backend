@@ -30,8 +30,6 @@ import org.springframework.stereotype.Service
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.TransactionDefinition
 import org.springframework.transaction.annotation.Transactional
-import org.springframework.transaction.support.TransactionSynchronization
-import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate
 import org.springframework.web.multipart.MultipartFile
 import java.util.UUID
@@ -111,25 +109,18 @@ class PostService(
             throw BusinessException(ErrorCode.INVALID_POST_INPUT)
         }
         val uploaded = multimediaService.uploadMultipartFiles(images, userId.toString(), applicationId)
-        var discard = true
+        var written = false
         try {
             currentCoroutineContext().ensureActive()
             writeTransaction.executeWithoutResult {
-                TransactionSynchronizationManager.registerSynchronization(
-                    object : TransactionSynchronization {
-                        override fun afterCompletion(status: Int) {
-                            // 커밋 결과가 불명확할 때는 이미 공개된 사진을 삭제하지 않는다.
-                            discard = status == TransactionSynchronization.STATUS_ROLLED_BACK
-                        }
-                    },
-                )
-                discard = false
                 val post = saveOrLoad()
                 uploaded.urls.forEach { postImageRepository.save(PostImage(post, it)) }
                 postRepository.flush()
+                written = true
             }
         } finally {
-            if (discard) uploaded.discard()
+            // 이후의 커밋 오류는 이미 반영됐을 수도 있다. 공개된 글의 사진을 지우지 않도록 그대로 둔다.
+            if (!written) uploaded.discard()
         }
     }
 
@@ -266,6 +257,7 @@ class PostService(
             throw BusinessException(ErrorCode.FORBIDDEN)
         }
         val postImageEntity = getPostImageEntity(postImageId)
+        if (postImageEntity.post.id != postId) throw BusinessException(ErrorCode.NOT_FOUND_POST_IMAGE)
         postImageRepository.delete(postImageEntity)
     }
 
