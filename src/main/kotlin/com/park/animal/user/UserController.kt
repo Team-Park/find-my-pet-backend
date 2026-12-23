@@ -26,6 +26,7 @@ class UserController {
     ): SucceededApiResponseBody<UserInfoResponse> {
         val response =
             UserInfoResponse(
+                id = passport.userId.toString(),
                 email = passport.requireUserContext().email.toString(),
                 role = passport.requireUserContext().applicationRole,
                 name = passport.requireUserContext().userName.toString(),
