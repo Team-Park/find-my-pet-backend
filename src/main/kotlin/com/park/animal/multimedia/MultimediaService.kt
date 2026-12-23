@@ -1,12 +1,19 @@
 package com.park.animal.multimedia
 
+import com.park.animal.common.http.error.exception.ImageUploadException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
 import org.springframework.web.multipart.MultipartFile
 import org.woo.storagesdk.dto.MinioUploadHeader
 import org.woo.storagesdk.dto.MinioUploadSpec
+import org.woo.storagesdk.usecase.MinioAdminClient
 import org.woo.storagesdk.usecase.StorageClient
 import java.util.UUID
 
@@ -19,41 +26,65 @@ import java.util.UUID
 @Service
 class MultimediaService(
     private val client: StorageClient,
+    private val admin: MinioAdminClient,
 ) {
     companion object {
         private const val SERVICE_PATH = "post"
         private const val DEFAULT_EXPIRY_SECONDS = 3600 // 1h
+        private const val DELETE_TIMEOUT_MS = 2000L
+        private val logger = LoggerFactory.getLogger(MultimediaService::class.java)
     }
 
     private fun newObjectKey(): String = "$SERVICE_PATH/${UUID.randomUUID()}"
 
-    /** `bucket/objectKey` composite 로 저장 — 읽을 때 split 해서 presign. */
-    private fun composite(bucket: String, objectKey: String): String = "$bucket/$objectKey"
+    class UploadedImages internal constructor(
+        val urls: List<String>,
+        val discard: suspend () -> Unit,
+    )
 
     suspend fun uploadMultipartFiles(
         files: List<MultipartFile>,
         userId: String,
         applicationId: String,
-    ): List<String> =
-        coroutineScope {
-            files
-                .map { file ->
-                    async {
-                        val objectKey = newObjectKey()
-                        val header =
-                            MinioUploadHeader(
-                                objectKey = objectKey,
-                                contentType = file.contentType ?: "application/octet-stream",
-                                contentLength = file.size.toInt(),
-                                uploadedBy = userId,
-                                applicationId = applicationId,
-                            )
-                        val spec = MinioUploadSpec(header = header, data = file.inputStream)
-                        val response = client.uploadStreamToMinio(spec)
-                        composite(response.bucket, response.objectKey)
-                    }
-                }.awaitAll()
+    ): UploadedImages {
+        // 성공을 확인한 이번 요청의 키만 보상 대상으로 보관한다. DB의 기존 URL은 사용하지 않는다.
+        val keys = mutableListOf<String>()
+        try {
+            for (file in files) {
+                val key = newObjectKey()
+                val header = MinioUploadHeader(
+                    objectKey = key,
+                    contentType = file.contentType ?: "application/octet-stream",
+                    contentLength = file.size.toInt(),
+                    uploadedBy = userId,
+                    applicationId = applicationId,
+                )
+                file.inputStream.use { input ->
+                    val response = client.uploadStreamToMinio(MinioUploadSpec(header, input))
+                    if (response.bucket != applicationId || response.objectKey != key) throw ImageUploadException()
+                    keys.add(key)
+                    if (response.size != file.size) throw ImageUploadException()
+                }
+            }
+        } catch (failure: Exception) {
+            discardUploads(applicationId, keys)
+            if (failure is CancellationException) throw failure
+            throw ImageUploadException().apply { initCause(failure) }
         }
+        return UploadedImages(keys.map { "$applicationId/$it" }) { discardUploads(applicationId, keys) }
+    }
+
+    private suspend fun discardUploads(bucket: String, keys: List<String>) {
+        withContext(NonCancellable) {
+            for (key in keys) {
+                try {
+                    withTimeout(DELETE_TIMEOUT_MS) { admin.deleteObject(bucket, key) }
+                } catch (failure: Exception) {
+                    logger.warn("Post upload cleanup failed type={}", failure.javaClass.simpleName)
+                }
+            }
+        }
+    }
 
     /**
      * 저장된 image_url(composite or legacy HTTP) 를 클라이언트가 바로 렌더 가능한 URL 로 변환.

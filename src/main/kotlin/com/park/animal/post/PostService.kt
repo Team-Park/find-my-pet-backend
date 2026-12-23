@@ -5,7 +5,6 @@ import com.park.animal.breed.entity.AnimalType
 import com.park.animal.breed.repository.BreedRepository
 import com.park.animal.common.http.error.ErrorCode
 import com.park.animal.common.http.error.exception.BusinessException
-import com.park.animal.common.http.error.exception.ImageUploadException
 import com.park.animal.multimedia.MultimediaService
 import com.park.animal.notification.NotificationService
 import com.park.animal.notification.entity.NotificationType
@@ -23,11 +22,16 @@ import com.park.animal.post.repository.PostImageRepository
 import com.park.animal.post.repository.PostNearbyRepository
 import com.park.animal.post.repository.PostRepository
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.springframework.stereotype.Service
+import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.TransactionDefinition
 import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.support.TransactionSynchronization
+import org.springframework.transaction.support.TransactionSynchronizationManager
+import org.springframework.transaction.support.TransactionTemplate
 import org.springframework.web.multipart.MultipartFile
 import java.util.UUID
 import kotlin.jvm.optionals.getOrElse
@@ -42,27 +46,43 @@ class PostService(
     private val postNearbyRepository: PostNearbyRepository,
     private val notificationService: NotificationService,
     private val bookmarkService: BookmarkService,
+    transactionManager: PlatformTransactionManager,
 ) {
     companion object {
         const val CANCEL_USER_NAME = "탈퇴한 사용자"
     }
 
-    @Transactional
+    private val writeTransaction =
+        TransactionTemplate(transactionManager).apply {
+            propagationBehavior = TransactionDefinition.PROPAGATION_REQUIRES_NEW
+        }
+
     suspend fun registerPost(command: RegisterPostCommand) {
-        validateBreed(command.animalType, command.breedId)
-        coroutineScope {
-            val post = Post.createPostFromCommand(command)
-            val postEntity =
-                withContext(Dispatchers.IO) {
-                    postRepository.save(post)
-                }
-            if (command.images.isNotEmpty()) {
-                val uploadImages = uploadImages(command.images, command.userId, command.applicationId)
-                withContext(Dispatchers.IO) {
-                    savePostImages(postEntity, uploadImages)
-                }
+        validatePostText(command.title, command.place, command.description)
+        withContext(Dispatchers.IO) {
+            validateBreed(command.animalType, command.breedId)
+            storeWithImages(command.images, command.userId, command.applicationId) {
+                postRepository.save(Post.createPostFromCommand(command))
             }
         }
+    }
+
+    private fun validatePostText(
+        title: String,
+        place: String,
+        description: String,
+        current: Post? = null,
+    ) {
+        // multipart의 CRLF는 두 글자다. 기존 장문은 원문 그대로 제출할 때만 허용한다.
+        fun validate(value: String, previous: String?) {
+            if (value == previous) return
+            if (value.isBlank() || value.codePointCount(0, value.length) > 255) {
+                throw BusinessException(ErrorCode.INVALID_POST_INPUT)
+            }
+        }
+        validate(title, current?.title)
+        validate(place, current?.place)
+        validate(description, current?.description)
     }
 
     private fun validateBreed(
@@ -79,25 +99,34 @@ class PostService(
         }
     }
 
-    private suspend fun uploadImages(
+    // JPA 트랜잭션 안에서는 코루틴 전환이나 외부 호출 없이 글과 사진을 함께 저장한다.
+    private suspend fun storeWithImages(
         images: List<MultipartFile>,
         userId: UUID,
         applicationId: String,
-    ): List<String> =
-        multimediaService.uploadMultipartFiles(images, userId.toString(), applicationId)
-            ?: throw ImageUploadException()
-
-    private suspend fun savePostImages(
-        post: Post,
-        imageUrls: List<String>,
+        saveOrLoad: () -> Post,
     ) {
-        imageUrls.forEach { url ->
-            val postImage =
-                PostImage(
-                    post = post,
-                    imageUrl = url,
+        if (images.size > 3 || images.any { it.isEmpty }) throw BusinessException(ErrorCode.INVALID_POST_INPUT)
+        val uploaded = multimediaService.uploadMultipartFiles(images, userId.toString(), applicationId)
+        var discard = true
+        try {
+            currentCoroutineContext().ensureActive()
+            writeTransaction.executeWithoutResult {
+                TransactionSynchronizationManager.registerSynchronization(
+                    object : TransactionSynchronization {
+                        override fun afterCompletion(status: Int) {
+                            // 커밋 결과가 불명확할 때는 이미 공개된 사진을 삭제하지 않는다.
+                            discard = status == TransactionSynchronization.STATUS_ROLLED_BACK
+                        }
+                    },
                 )
-            postImageRepository.save(postImage)
+                discard = false
+                val post = saveOrLoad()
+                uploaded.urls.forEach { postImageRepository.save(PostImage(post, it)) }
+                postRepository.flush()
+            }
+        } finally {
+            if (discard) uploaded.discard()
         }
     }
 
@@ -186,6 +215,7 @@ class PostService(
         if (post.authorId != userId) {
             throw BusinessException(ErrorCode.FORBIDDEN)
         }
+        validatePostText(command.title, command.place, command.description, post)
         validateBreed(command.animalType, command.breedId)
         post.update(
             title = command.title,
@@ -204,20 +234,21 @@ class PostService(
         )
     }
 
-    @Transactional
-    fun addPostImage(
+    suspend fun addPostImage(
         images: List<MultipartFile>,
         postId: UUID,
         userId: UUID,
         applicationId: String,
     ) {
-        val postEntity = getPostEntity(postId)
-        if (postEntity.authorId != userId) {
-            throw BusinessException(ErrorCode.FORBIDDEN)
+        fun ownedPost(): Post {
+            val post = getPostEntity(postId)
+            if (post.deletedAt != null) throw BusinessException(ErrorCode.NOT_FOUND_POST)
+            if (post.authorId != userId) throw BusinessException(ErrorCode.FORBIDDEN)
+            return post
         }
-        runBlocking {
-            val uploadImages = uploadImages(images, userId, applicationId)
-            savePostImages(postEntity, uploadImages)
+        withContext(Dispatchers.IO) {
+            ownedPost()
+            storeWithImages(images, userId, applicationId, ::ownedPost)
         }
     }
 

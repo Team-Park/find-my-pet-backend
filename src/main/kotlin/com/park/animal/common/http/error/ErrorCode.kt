@@ -27,6 +27,7 @@ enum class ErrorCode(
     NOT_FOUND_USER("user 를 찾을 수 없습니다", HttpStatus.BAD_REQUEST, WARN),
 
     // post
+    INVALID_POST_INPUT("게시글 입력 내용과 첨부 사진을 확인해 주세요.", HttpStatus.BAD_REQUEST, WARN),
     NOT_FOUND_POST("게시글 상세조회 실패", HttpStatus.BAD_REQUEST, WARN),
     FAILURE_UPLOAD_IMAGE("이미지 업로드하는데 실패했습니다.", HttpStatus.INTERNAL_SERVER_ERROR, ERROR),
     NOT_FOUND_POST_IMAGE("게시글 이미지 조회 실패", HttpStatus.BAD_REQUEST, WARN),

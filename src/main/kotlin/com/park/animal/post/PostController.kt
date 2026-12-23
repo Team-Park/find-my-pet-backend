@@ -181,7 +181,7 @@ class PostController(
         summary = "게시글에 이미지 추가",
         security = [SecurityRequirement(name = SwaggerConfig.AUTHORIZATION_BEARER_SECURITY_SCHEME_NAME)],
     )
-    fun addPostImage(
+    suspend fun addPostImage(
         @AuthenticationUser
         @Parameter(hidden = true)
         passport: Passport,
