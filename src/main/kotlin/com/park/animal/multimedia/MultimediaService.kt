@@ -9,6 +9,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.slf4j.LoggerFactory
+import org.springframework.http.InvalidMediaTypeException
+import org.springframework.http.MediaType
 import org.springframework.stereotype.Service
 import org.springframework.web.multipart.MultipartFile
 import org.woo.storagesdk.dto.MinioUploadHeader
@@ -16,6 +18,24 @@ import org.woo.storagesdk.dto.MinioUploadSpec
 import org.woo.storagesdk.usecase.MinioAdminClient
 import org.woo.storagesdk.usecase.StorageClient
 import java.util.UUID
+
+/**
+ * 사진을 저장할 때 쓸 형식. 사진으로 받을 수 없는 파일이면 null.
+ *
+ * 저장된 파일은 로그인 쿠키와 같은 도메인에서 열린다. HTML이나 SVG처럼 브라우저가 실행할 수 있는 형식은 받지 않는다.
+ * 일부 기기는 사진 형식을 알려 주지 않으므로, 형식이 없으면 실행되지 않는 일반 파일 형식으로 저장한다.
+ */
+fun photoContentType(file: MultipartFile): String? {
+    val type =
+        try {
+            MediaType.parseMediaType(file.contentType.orEmpty().ifBlank { MediaType.APPLICATION_OCTET_STREAM_VALUE })
+        } catch (e: InvalidMediaTypeException) {
+            return null
+        }
+    val name = "${type.type}/${type.subtype}"
+    val isPhoto = type.isConcrete && type.type == "image" && !type.subtype.endsWith("xml")
+    return name.takeIf { isPhoto || it == MediaType.APPLICATION_OCTET_STREAM_VALUE }
+}
 
 /**
  * 게시글 이미지 업로드 · 조회용 Presigned URL 래퍼.
@@ -54,7 +74,7 @@ class MultimediaService(
                 val key = newObjectKey()
                 val header = MinioUploadHeader(
                     objectKey = key,
-                    contentType = file.contentType ?: "application/octet-stream",
+                    contentType = requireNotNull(photoContentType(file)),
                     contentLength = file.size.toInt(),
                     uploadedBy = userId,
                     applicationId = applicationId,

@@ -6,6 +6,7 @@ import com.park.animal.breed.repository.BreedRepository
 import com.park.animal.common.http.error.ErrorCode
 import com.park.animal.common.http.error.exception.BusinessException
 import com.park.animal.multimedia.MultimediaService
+import com.park.animal.multimedia.photoContentType
 import com.park.animal.notification.NotificationService
 import com.park.animal.notification.entity.NotificationType
 import com.park.animal.post.dto.PostDetailResponse
@@ -106,7 +107,9 @@ class PostService(
         applicationId: String,
         saveOrLoad: () -> Post,
     ) {
-        if (images.size > 3 || images.any { it.isEmpty }) throw BusinessException(ErrorCode.INVALID_POST_INPUT)
+        if (images.size > 3 || images.any { it.isEmpty || photoContentType(it) == null }) {
+            throw BusinessException(ErrorCode.INVALID_POST_INPUT)
+        }
         val uploaded = multimediaService.uploadMultipartFiles(images, userId.toString(), applicationId)
         var discard = true
         try {

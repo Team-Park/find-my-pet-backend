@@ -103,6 +103,7 @@ class PostRegistrationIT {
         )
     private val uploaded = mutableListOf<String>()
     private val removed = mutableListOf<String>()
+    private val contentTypes = mutableListOf<String?>()
     private var failSecondUpload = false
     private var foreignKey = false
 
@@ -115,6 +116,7 @@ class PostRegistrationIT {
                 if (failSecondUpload && uploaded.isNotEmpty()) error("storage unavailable")
                 if (foreignKey) return@thenAnswer MinioUploadResponse("fixture", "post/other", 2, "fixture")
                 uploaded.add(header.objectKey)
+                contentTypes.add(header.contentType)
                 MinioUploadResponse(header.applicationId, header.objectKey, 2, "fixture")
             }
             whenever(admin.deleteObject(any(), any(), anyVararg())).thenAnswer {
@@ -229,6 +231,36 @@ class PostRegistrationIT {
         }
         verifyNoInteractions(storage, admin)
         assertTrue(ids().isEmpty())
+    }
+
+    @Test
+    fun filesThatABrowserCouldRunAreRejectedBeforeUpload() = runBlocking {
+        val post = posts.save(Post.createPostFromCommand(command))
+        listOf("text/html", "TEXT/HTML; charset=utf-8", "image/svg+xml", "application/xhtml+xml", "application/pdf", "not a type").forEach { type ->
+            val file = MockMultipartFile("image", "photo.jpg", type, byteArrayOf(1, 2))
+            listOf<suspend () -> Unit>(
+                { service.registerPost(command.copy(images = listOf(photo, file))) },
+                { service.addPostImage(listOf(file), post.id, owner, command.applicationId) },
+            ).forEach { save ->
+                val error = assertFailsWith<BusinessException>(type) { save() }
+                assertEquals("INVALID_POST_INPUT", error.errorCode.name, type)
+            }
+        }
+        verifyNoInteractions(storage, admin)
+        assertEquals(listOf(post.id.toString()), ids())
+    }
+
+    @Test
+    fun phonePhotosAreStoredWithAPlainContentType() = runBlocking {
+        // 일부 기기는 HEIC 사진의 형식을 알려 주지 않아 application/octet-stream으로 전송된다.
+        val sent = listOf("image/jpeg", "IMAGE/HEIC", "image/webp; q=1", "application/octet-stream", null)
+        sent.chunked(3).forEach { types ->
+            service.registerPost(command.copy(images = types.map { MockMultipartFile("image", "photo", it, byteArrayOf(1, 2)) }))
+        }
+        assertEquals(
+            listOf<String?>("image/jpeg", "image/heic", "image/webp", "application/octet-stream", "application/octet-stream"),
+            contentTypes,
+        )
     }
 
     @Test
