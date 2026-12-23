@@ -70,7 +70,7 @@ class PassportInterceptor : HandlerInterceptor {
             Jackson.readValue(raw, Passport::class.java)
             true
         } catch (e: Exception) {
-            log().warn("PassportInterceptor: invalid X-User-Passport — ${e.message}")
+            log().warn("errorCode=INVALID_PASSPORT type=${e.javaClass.simpleName}")
             false
         }
     }

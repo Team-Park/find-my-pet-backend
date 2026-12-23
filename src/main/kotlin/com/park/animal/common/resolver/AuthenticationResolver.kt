@@ -44,7 +44,7 @@ class AuthenticationResolver(
             try {
                 request.getPassport()
             } catch (e: Exception) {
-                log().warn("failed to parse X-User-Passport: ${e.message}")
+                log().warn("errorCode=INVALID_PASSPORT type=${e.javaClass.simpleName}")
                 null
             }
 
@@ -68,7 +68,7 @@ class AuthenticationResolver(
             }
             passport
         }.onFailure {
-            log().warn("failed to load user context cause ${it.cause} message = ${it.message}")
+            log().warn("errorCode=USER_CONTEXT_NOT_LOADED type=${it.javaClass.simpleName}")
             if (isRequired) throw BusinessException(ErrorCode.FORBIDDEN)
         }.getOrElse { passport } // userContext 로드 실패 + isRequired=false → passport 자체는 반환
     }

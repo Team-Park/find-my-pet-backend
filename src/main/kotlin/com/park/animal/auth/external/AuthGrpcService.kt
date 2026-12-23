@@ -27,7 +27,7 @@ class AuthGrpcService {
                         )
                 response
             }.onFailure { exception ->
-                log().error(exception.stackTraceToString())
+                log().error("errorCode=USER_CONTEXT_NOT_LOADED type=${exception.javaClass.simpleName}")
                 continuation.resumeWithException(exception)
             }.onSuccess { response ->
                 continuation.resume(response)
